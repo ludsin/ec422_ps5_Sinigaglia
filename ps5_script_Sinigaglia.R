@@ -90,3 +90,335 @@ kept
 nrow(kept)
 
 head(kept, 5)
+
+
+# 2.4 - The Horse Race
+
+origins <- which(fm_u$date >= as.Date("1989-12-01"))
+own <- X[, "UNRATE"]
+
+e_ar <- e_ridge <- e_lasso <- n_kept <- numeric(length(origins))
+
+for (j in seq_along(origins)) {
+  T <- origins[j]
+  tr <- 1:(T - 1)
+  
+  e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+  
+  f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+  f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+  
+  e_ridge[j] <- y[T] - predict(f_r, X[T, , drop = FALSE], s = lam_ridge)
+  e_lasso[j] <- y[T] - predict(f_l, X[T, , drop = FALSE], s = lam_lasso)
+  
+  n_kept[j] <- sum(coef(f_l, s = lam_lasso)[-1] != 0)
+}
+
+# 2.4a - Forecast evaluation
+
+unrate_results <- tibble(
+  Model = c("AR(1)", "Ridge", "Lasso"),
+  RMSE = sqrt(c(mean(e_ar^2),
+                mean(e_ridge^2),
+                mean(e_lasso^2))),
+  MAE = c(mean(abs(e_ar)),
+          mean(abs(e_ridge)),
+          mean(abs(e_lasso))))
+
+unrate_results
+
+length(origins)
+
+100 * (unrate_results$RMSE[1] - 
+         min(unrate_results$RMSE)) / unrate_results$RMSE[1]
+
+# 2.4b - Diebold-Mariano test
+
+forecast::dm.test(e_ar, e_lasso, h = 1, power = 2)
+
+# 2.4c - Lasso predictor selection over time
+
+tibble(date = fm_u$date[origins],
+       n_kept = n_kept) |>
+  ggplot(aes(x = date, y = n_kept)) +
+  geom_line(color = "steelblue") +
+  labs(title = "Number of Predictors Selected by Lasso",
+       x = "Date",
+       y = "Number of Predictors") +
+  theme_minimal()
+
+summary(n_kept)
+
+# Save results for Quarto
+
+dir.create("results", showWarnings = FALSE)
+
+saveRDS(
+  list(unrate_results = unrate_results,
+       origins = origins,
+       e_ar = e_ar,
+       e_ridge = e_ridge,
+       e_lasso = e_lasso,
+       n_kept = n_kept),
+  "results/unrate_race.rds"
+)
+
+
+# 2.5 - Sparse vs. Dense: Housing Starts
+
+penalized_race <- function(target) {
+  d <- fm |>
+    mutate(y_next = lead(.data[[target]])) |>
+    filter(!is.na(y_next))
+  
+  X <- d |> select(-date, -y_next) |> as.matrix()
+  y <- d$y_next
+  own <- X[, target]
+  
+  train <- d$date < as.Date("1979-12-01")
+  
+  val <- d$date >= as.Date("1979-12-01") &
+    d$date < as.Date("1989-12-01")
+  
+  lam <- c(ridge = 0, lasso = 1) |>
+    map_dbl(function(a) {
+      f <- glmnet(X[train, ], y[train],
+                  alpha = a, lambda = grid)
+      
+      grid[which.min(colMeans(
+        (y[val] - predict(f, X[val, ]))^2))]
+    })
+  
+  origins <- which(d$date >= as.Date("1989-12-01"))
+  
+  e_ar <- e_ridge <- e_lasso <- numeric(length(origins))
+  
+  for (j in seq_along(origins)) {
+    T <- origins[j]
+    tr <- 1:(T - 1)
+    
+    e_ar[j] <- y[T] -
+      sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+    
+    f_r <- glmnet(X[tr, ], y[tr],
+                  alpha = 0, lambda = grid)
+    
+    f_l <- glmnet(X[tr, ], y[tr],
+                  alpha = 1, lambda = grid)
+    
+    e_ridge[j] <- y[T] -
+      predict(f_r, X[T, , drop = FALSE], s = lam["ridge"])
+    
+    e_lasso[j] <- y[T] -
+      predict(f_l, X[T, , drop = FALSE], s = lam["lasso"])
+  }
+  
+  tibble(
+    target,
+    RMSE_AR = sqrt(mean(e_ar^2)),
+    RMSE_ridge = sqrt(mean(e_ridge^2)),
+    RMSE_lasso = sqrt(mean(e_lasso^2))
+  )
+}
+
+
+unrate_check <- penalized_race("UNRATE")
+unrate_check
+
+houst_results <- penalized_race("HOUST")
+houst_results
+
+saveRDS(unrate_check, "results/unrate_check.rds")
+saveRDS(houst_results, "results/houst_results.rds")
+
+
+# Part 3 - Peak Electricity Demand
+
+# 3.1a - The Data
+
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,
+            Temp = max(Temperature),
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),
+         Lag1 = lag(Peak, 1),
+         Lag7 = lag(Peak, 7),
+         TempLag1 = lag(Temp, 1)) |>
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+head(elec)
+
+# 3.1b - Peak demand and temperature
+
+ggplot(elec, aes(x = Temp, y = Peak)) +
+  geom_point(alpha = 0.5) +
+  labs(title = "Peak Electricity Demand vs. Temperature",
+       x = "Maximum Daily Temperature (C)",
+       y = "Peak Electricity Demand (GW)") +
+  theme_minimal()
+
+# 3.2 - Tune Boosting on a Validation Sample
+
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak,
+          nrounds = rounds,
+          max_depth = depth,
+          learning_rate = eta,
+          nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(
+  depth = c(2, 4, 6),
+  eta = c(0.05, 0.3),
+  rounds = c(100, 500)
+)
+
+xgb_grid$val_rmse <- NA
+
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i],
+               xgb_grid$eta[i],
+               xgb_grid$rounds[i])
+  
+  xgb_grid$val_rmse[i] <- sqrt(
+    mean((va$Peak - predict(m, va[features]))^2))
+}
+
+xgb_grid <- arrange(xgb_grid, val_rmse)
+
+xgb_grid
+
+best <- xgb_grid[1, ]
+
+best
+
+nrow(xgb_grid)
+
+
+# 3.3 - The Horse Race
+
+test_dates <- elec$Date[year(elec$Date) == 2014]
+
+refit_dates <- test_dates[
+  seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  
+  end <- if (k < length(refit_dates)) {
+    refit_dates[k + 1] - 1
+  } else {
+    max(elec$Date)
+  }
+  
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  
+  m_lin <- lm(Peak ~ Day + Holiday + Temp +
+                Lag1 + Lag7, data = train)
+  
+  m_quad <- lm(Peak ~ Day + Holiday + Temp +
+                 I(Temp^2) + Lag1 + Lag7, data = train)
+  
+  m_rf <- ranger(Peak ~ Day + Holiday + Temp +
+                   Lag1 + Lag7, data = train, seed = 422)
+  
+  m_xgb <- fit_xgb(train, best$depth,
+                   best$eta, best$rounds)
+  
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date,
+    Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+# 3.3a - Forecast evaluation
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual),
+                 names_to = "Model",
+                 values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(
+      RMSE = sqrt(mean((Actual - Forecast)^2)),
+      MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+
+elec_accuracy(elec_fc)
+
+# 3.3b - Extreme peak demand
+
+max(elec$Peak[year(elec$Date) <= 2013])
+
+elec_fc |>
+  filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+saveRDS(elec_fc, "results/elec_fc.rds")
+saveRDS(xgb_grid, "results/xgb_grid.rds")
+
+# 3.4 - Feature Engineering: Yesterday's Temperature
+
+features2 <- c(features, "TempLag1")
+
+elec_fc2 <- NULL
+
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  
+  end <- if (k < length(refit_dates)) {
+    refit_dates[k + 1] - 1
+  } else {
+    max(elec$Date)
+  }
+  
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp +
+                  I(Temp^2) + TempLag1 +
+                  I(TempLag1^2) + Lag1 + Lag7,
+                data = train)
+  
+  m_xgb2 <- xgboost(
+    x = train[features2],
+    y = train$Peak,
+    nrounds = best$rounds,
+    max_depth = best$depth,
+    learning_rate = best$eta,
+    nthreads = 1,
+    seed = 422
+  )
+  
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date,
+    Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+
+elec_accuracy(elec_fc2)
+
+
+# Compare original and improved models
+
+bind_rows(
+  elec_accuracy(elec_fc),
+  elec_accuracy(elec_fc2)
+) |>
+  arrange(RMSE)
+
+saveRDS(elec_fc2, "results/elec_fc2.rds")
